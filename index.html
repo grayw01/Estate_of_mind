@@ -1,0 +1,146 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>E-stateofmind</title>
+<style>
+  body{font-family:system-ui,sans-serif;max-width:760px;margin:2rem auto;padding:0 1rem;line-height:1.4}
+  section{border:1px solid #ccc;border-radius:8px;padding:1rem;margin:1rem 0}
+  label{margin-right:.75rem}
+  .big{font-size:2rem;font-weight:600}
+  table{width:100%;border-collapse:collapse;margin:.75rem 0}
+  td{padding:.35rem .25rem;border-bottom:1px solid #eee}
+  td.name{width:55%}
+  input[type=text]{width:7rem;padding:.25rem}
+  input.bad{border:2px solid #c0392b}
+  small{color:#666}
+</style>
+<!-- written by publish_frontend.py; defines window.API_URL -->
+<script src="config.js"></script>
+</head>
+<body>
+<h1>E-stateofmind</h1>
+<p>Pick a country and year to see the model's estimate of its life-satisfaction
+(Life Ladder) score and the nine factors it relies on most. Edit any value and
+predict again. Results are model associations, not causal effects.</p>
+
+<section>
+  <label>Country <select id="country"></select></label>
+  <label>Year <select id="year"></select></label>
+  <button id="predict">Predict</button>
+</section>
+
+<section id="result" hidden>
+  <h2 id="title"></h2>
+  <p>Predicted score: <span class="big" id="pred"></span><br>
+     <small id="detail"></small></p>
+  <table id="feats"></table>
+  <button id="repredict">Predict again with my edits</button>
+  <p><small>Only the edited factor changes. All other factors stay as
+  recorded for this country and year.</small></p>
+</section>
+
+<script>
+const API = (window.API_URL || "").replace(/\/$/, "");
+const $ = id => document.getElementById(id);
+let countries = [];
+let original = {};   // feature name -> value as first returned
+
+const fmt = v => (v == null ? "n/a" : Number(v).toFixed(2));
+
+async function call(path, body) {
+  const opts = body
+    ? { method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body) }
+    : {};
+  const r = await fetch(API + path, opts);
+  if (!r.ok) throw new Error("HTTP " + r.status);
+  return r.json();
+}
+
+function fillYears() {
+  const c = countries.find(c => c.iso === $("country").value);
+  $("year").innerHTML = c.years.map(y => `<option>${y}</option>`).join("");
+  $("result").hidden = true;          // clear old result on change
+}
+
+function render(r, isFirst) {
+  const c = countries.find(c => c.iso === $("country").value);
+  $("title").textContent = `${c.name}, ${$("year").value}`;
+  $("pred").textContent = fmt(r.predicted);
+  let d = `Actual score: ${fmt(r.actual)}`;
+  if (!isFirst && r.baseline != null)
+    d += ` | Unedited prediction: ${fmt(r.baseline)}`;
+  $("detail").textContent = d;
+
+  if (isFirst) {
+    original = {};
+    const t = $("feats");
+    t.innerHTML = "";
+    r.features.forEach(f => {
+      original[f.name] = f.value;
+      const tr = document.createElement("tr");
+      const n = document.createElement("td");
+      n.className = "name";
+      n.textContent = f.name;
+      const v = document.createElement("td");
+      const inp = document.createElement("input");
+      inp.type = "text";
+      inp.inputMode = "decimal";
+      inp.value = f.value;
+      inp.dataset.name = f.name;
+      inp.dataset.lo = f.lo;
+      inp.dataset.hi = f.hi;
+      v.appendChild(inp);
+      const hint = document.createElement("td");
+      hint.innerHTML = `<small>typical ${Number(f.lo).toPrecision(3)} to ${Number(f.hi).toPrecision(3)}</small>`;
+      tr.append(n, v, hint);
+      t.appendChild(tr);
+    });
+  }
+  $("result").hidden = false;
+}
+
+async function predict() {
+  const r = await call("/predict",
+    { iso: $("country").value, year: +$("year").value });
+  render(r, true);
+}
+
+async function repredict() {
+  const overrides = {};
+  let ok = true;
+  document.querySelectorAll("#feats input").forEach(i => {
+    const x = parseFloat(i.value);
+    i.classList.toggle("bad", isNaN(x));
+    if (isNaN(x)) { ok = false; return; }
+    if (x !== Number(original[i.dataset.name]))
+      overrides[i.dataset.name] = x;
+  });
+  if (!ok) { alert("Please enter numbers only."); return; }
+  const r = await call("/predict",
+    { iso: $("country").value, year: +$("year").value, overrides });
+  render(r, false);
+}
+
+const guard = fn => async () => {
+  try { await fn(); } catch (e) { alert("Request failed: " + e.message); }
+};
+
+async function init() {
+  if (!API) throw new Error("config.js is missing or empty (no API URL)");
+  countries = (await call("/countries")).countries;
+  $("country").innerHTML =
+    countries.map(c => `<option value="${c.iso}">${c.name}</option>`).join("");
+  $("country").onchange = fillYears;
+  $("year").onchange = () => { $("result").hidden = true; };
+  fillYears();
+}
+
+$("predict").onclick = guard(predict);
+$("repredict").onclick = guard(repredict);
+init().catch(e => alert("Could not load countries: " + e.message));
+</script>
+</body>
+</html>

@@ -1,0 +1,1 @@
+window.API_URL = 'https://067jfmk4x9.execute-api.us-east-2.amazonaws.com';

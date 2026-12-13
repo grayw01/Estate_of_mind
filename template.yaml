@@ -1,0 +1,157 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >
+  E-stateofmind. One Lambda function (loads the model from a private S3 bucket
+  at cold start) behind an HTTP API, running under a least-privilege IAM role
+  created by this stack. Deleting this stack removes everything it creates.
+  The two S3 buckets are created by hand and are NOT part of the stack.
+
+Parameters:
+  ArtifactBucket:
+    Type: String
+    Description: Private bucket that already holds lambda.zip and the five build files (model.joblib, scaler.json, features.npy, index.json, top_features.json), all in the bucket root.
+  ExistingRoleArn:
+    Type: String
+    Default: ""
+    Description: Leave EMPTY to let this stack create the function's role (least privilege). Fill in an existing role's ARN only if role creation is blocked in this account.
+
+Conditions:
+  CreateRole: !Equals [!Ref ExistingRoleArn, ""]
+
+Resources:
+
+  # Least-privilege role for the function. It can read objects in the artifact
+  # bucket and write to ITS OWN log group, and nothing else. Lambda code is
+  # fetched from S3 by CloudFormation using the deployer's credentials, so the
+  # function role does not need access for that.
+  LambdaRole:
+    Type: AWS::IAM::Role
+    Condition: CreateRole
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: estateofmind-least-privilege
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: ReadArtifactsOnly
+                Effect: Allow
+                Action: s3:GetObject
+                Resource: !Sub "arn:aws:s3:::${ArtifactBucket}/*"
+              - Sid: WriteOwnLogsOnly
+                Effect: Allow
+                Action:
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: !Sub "arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/lambda/estateofmind-predict:*"
+
+  # Log group is declared here so that deleting the stack also deletes the logs
+  # (otherwise Lambda creates the group itself and it survives teardown).
+  # If a group with this name already exists, creation fails: delete the old
+  # group in CloudWatch first.
+  LogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: /aws/lambda/estateofmind-predict
+      RetentionInDays: 7
+
+  # The prediction function. Everything at the top of app.py runs once per
+  # container (the cold start): it downloads the artifacts from ArtifactBucket.
+  PredictFunction:
+    Type: AWS::Lambda::Function
+    DependsOn: LogGroup
+    Properties:
+      FunctionName: estateofmind-predict   # loadtest.py looks the function up by this name
+      Runtime: python3.12                  # must match --python-version 3.12 used to build lambda.zip
+      Handler: app.lambda_handler          # file app.py, function lambda_handler
+      Role: !If [CreateRole, !GetAtt LambdaRole.Arn, !Ref ExistingRoleArn]
+      Code:
+        S3Bucket: !Ref ArtifactBucket
+        S3Key: lambda.zip
+      MemorySize: 512                      # starting value; loadtest.py changes it per experiment arm
+      Timeout: 30                          # a cold start downloads five files from S3
+      Environment:
+        Variables:
+          ARTIFACT_BUCKET: !Ref ArtifactBucket   # read by app.py
+
+  # HTTP API (not the older REST API): app.py reads the "payload v2" event format.
+  # No CORS block on purpose: app.py answers OPTIONS and adds the CORS headers
+  # itself, and doing it in both places would duplicate the headers.
+  HttpApi:
+    Type: AWS::ApiGatewayV2::Api
+    Properties:
+      Name: estateofmind-api
+      ProtocolType: HTTP
+
+  # Connects the API to the Lambda and passes the whole request through.
+  Integration:
+    Type: AWS::ApiGatewayV2::Integration
+    Properties:
+      ApiId: !Ref HttpApi
+      IntegrationType: AWS_PROXY
+      IntegrationUri: !GetAtt PredictFunction.Arn
+      PayloadFormatVersion: "2.0"
+
+  # Four routes, all sent to the same function. The OPTIONS routes handle the
+  # browser's CORS preflight check before it sends the POST.
+  RouteCountries:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: "GET /countries"
+      Target: !Sub "integrations/${Integration}"
+
+  RoutePredict:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: "POST /predict"
+      Target: !Sub "integrations/${Integration}"
+
+  RouteCountriesOptions:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: "OPTIONS /countries"
+      Target: !Sub "integrations/${Integration}"
+
+  RoutePredictOptions:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref HttpApi
+      RouteKey: "OPTIONS /predict"
+      Target: !Sub "integrations/${Integration}"
+
+  # The default stage serves the API at the root URL (no /stage prefix) and
+  # publishes route changes automatically.
+  Stage:
+    Type: AWS::ApiGatewayV2::Stage
+    Properties:
+      ApiId: !Ref HttpApi
+      StageName: $default
+      AutoDeploy: true
+
+  # Without this permission API Gateway is not allowed to call the function,
+  # and every request fails with a 500 that looks like a code bug.
+  InvokePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref PredictFunction
+      Action: lambda:InvokeFunction
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub "arn:aws:execute-api:${AWS::Region}:${AWS::AccountId}:${HttpApi}/*/*"
+
+Outputs:
+  # loadtest.py and publish_frontend.py both read this exact key.
+  # The value has no trailing slash; they append /countries and /predict.
+  ApiUrl:
+    Description: Base URL of the API
+    Value: !GetAtt HttpApi.ApiEndpoint
+  FunctionRoleArn:
+    Description: Role the function runs under (for the report)
+    Value: !If [CreateRole, !GetAtt LambdaRole.Arn, !Ref ExistingRoleArn]
